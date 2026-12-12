@@ -25,7 +25,7 @@ COLONY_SURFACE=cloud-container colony/agent-tools.sh smoke   # writes colony-age
 |---|---|---|
 | Godot 4.7.1 | `github.com/godotengine/godot` release zip | SHA512-SUMS.txt |
 | Blender 5.3.0 | `download.blender.org` tarball when reachable | publisher .sha256 |
-| Blender 5.3.0 (fallback) | Blender Foundation `bpy` wheel on PyPI | pip hash check |
+| Blender 5.3.0 (fallback) | Blender Foundation `bpy` wheel on PyPI | pinned wheel SHA-256 (`COLONY_BPY_SHA256`); its dependencies are index-trusted |
 | Colony scripts | `raw.githubusercontent.com` at pinned commit SHAs | commit-pinned URL |
 
 Some sandboxes block `download.blender.org`; `auto` mode then uses the `bpy` wheel.
@@ -52,11 +52,17 @@ The inspectors' own docs are installed beside them in `$COLONY_TOOLS_DIR/colony/
 ## Smoke receipt
 
 `smoke` builds a throwaway project, runs both inspectors, makes a cube in Blender,
-exports it through the colony addon and imports the GLB into Godot. It writes
-`colony.agent-tools-smoke/v1` JSON with each check, the pinned refs, the Blender
-route used, and `surface`/`native` labels taken from `COLONY_SURFACE` and
-`COLONY_NATIVE` (default `unlabelled` and `false`). Exit 0 only when every check
-passes or is skipped. A cloud run is not a native fleet receipt.
+exports it through the colony addon and imports the GLB into Godot. A check passes
+only when its tool exits 0 **and** its artefact validates: the Godot version matches
+the pin, both inspector reports parse with the fixture's exact node census and the
+pinned engine identity, the GLB's QA JSON reports one 12-triangle cube, the batch
+receipt shows 1 found / 0 failed, and Godot writes an imported scene for the GLB.
+
+The receipt is `colony.agent-tools-smoke/v2` JSON with each check, the reasons for
+any failure, the pinned refs, the Blender route used, and `surface`/`native` labels
+taken from `COLONY_SURFACE` and `COLONY_NATIVE` (default `unlabelled` and `false`).
+Exit 0 only when every check passes or is skipped. The work dir is removed on
+success and kept on failure. A cloud run is not a native fleet receipt.
 
 ## Updating the pins
 

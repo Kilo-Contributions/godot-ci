@@ -5,12 +5,13 @@
 #
 #   colony/agent-tools.sh install   # download, verify, install into $COLONY_TOOLS_DIR
 #   colony/agent-tools.sh smoke     # prove the toolchain end to end, write a JSON receipt
-#   colony/agent-tools.sh env       # print the env file path to source
+#   colony/agent-tools.sh env       # print the env file path to source (after install)
 #
-# Everything comes from official, checksum-verified sources:
+# Sources and integrity:
 #   Godot   github.com/godotengine/godot release zip, verified against SHA512-SUMS.txt
-#   Blender download.blender.org tarball (verified against its .sha256) when that host
-#           is reachable, otherwise the Blender Foundation's `bpy` wheel from PyPI
+#   Blender download.blender.org tarball, verified against its .sha256, when that host
+#           is reachable; otherwise the Blender Foundation `bpy` wheel from PyPI,
+#           verified against a pinned SHA-256 (its dependencies are index-trusted)
 #   Colony  inspector/addon files from the Kilo-Contributions forks at pinned commit SHAs
 #
 # The colony's Blender fork changes are pure Python and its Godot inspectors are
@@ -27,6 +28,11 @@ COLONY_GODOT_SCRIPTS_REF="${COLONY_GODOT_SCRIPTS_REF:-3d1bd974a2493f87c7d7746d5c
 COLONY_BLENDER_ADDON_REF="${COLONY_BLENDER_ADDON_REF:-23d97ba77372eadc5434016cac794652be3eee92}"
 # blender = official tarball only, bpy = PyPI wheel only, auto = tarball then wheel.
 COLONY_BLENDER_SOURCE="${COLONY_BLENDER_SOURCE:-auto}"
+# SHA-256 of bpy-5.3.0-cp313-cp313-manylinux_2_28_x86_64.whl (matches PyPI's published digest).
+# Set COLONY_BPY_SHA256 when using another BLENDER_VERSION with the bpy route.
+if [[ -z "${COLONY_BPY_SHA256:-}" && "$BLENDER_VERSION" == 5.3.0 ]]; then
+  COLONY_BPY_SHA256=5850cd39369e4cd8c67ed067d39ec1e57426103ddc709436e13209b56665c6a0
+fi
 
 RAW=https://raw.githubusercontent.com
 BIN="$COLONY_TOOLS_DIR/bin"
@@ -36,6 +42,16 @@ log() { printf '[colony-tools] %s\n' "$*" >&2; }
 die() { log "FAIL: $*"; exit 1; }
 fetch() { curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 --proto '=https' --proto-redir '=https' "$@"; }
 need() { command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"; }
+
+# write_wrapper FILE ARGV...: a script that execs ARGV (each word shell-quoted) plus "$@".
+write_wrapper() {
+  local file="$1"; shift
+  { printf '#!/usr/bin/env bash\nscript="$1"; shift\nexec'
+    printf ' %q' "$@"
+    printf ' "$script" "$@"\n'
+  } > "$file"
+  chmod +x "$file"
+}
 
 install_godot() {
   local tag="${GODOT_VERSION}-${GODOT_RELEASE}"
@@ -56,16 +72,6 @@ install_godot() {
   ln -sfn "$dir/$exe" "$BIN/godot"
 }
 
-write_blender_py_tarball() {
-  # blender-py SCRIPT [-- args]: one calling shape for both install routes.
-  cat > "$BIN/blender-py" <<WRAP
-#!/usr/bin/env bash
-script="\$1"; shift
-exec "$1" --background --factory-startup --python-exit-code 1 --python "\$script" "\$@"
-WRAP
-  chmod +x "$BIN/blender-py"
-}
-
 install_blender_tarball() {
   local series="${BLENDER_VERSION%.*}" dir="$COLONY_TOOLS_DIR/blender"
   local file="blender-${BLENDER_VERSION}-linux-x64.tar.xz" root="blender-${BLENDER_VERSION}-linux-x64"
@@ -82,27 +88,31 @@ install_blender_tarball() {
     [[ -x "$dir/$root/blender" ]] || die "blender tarball has no executable $root/blender"
   fi
   ln -sfn "$dir/$root/blender" "$BIN/blender"
-  write_blender_py_tarball "$dir/$root/blender"
+  # blender-py SCRIPT [-- args]: one calling shape for both install routes.
+  write_wrapper "$BIN/blender-py" "$dir/$root/blender" --background --factory-startup --python-exit-code 1 --python
   echo tarball > "$COLONY_TOOLS_DIR/blender.source"
 }
 
 install_blender_bpy() {
   need python3
-  local venv="$COLONY_TOOLS_DIR/bpy-venv"
+  [[ -n "${COLONY_BPY_SHA256:-}" ]] || die "no pinned wheel hash for bpy==$BLENDER_VERSION; set COLONY_BPY_SHA256"
+  local venv="$COLONY_TOOLS_DIR/bpy-venv" wheels="$COLONY_TOOLS_DIR/bpy-wheel"
   if ! "$venv/bin/python" -I -c "import bpy, sys; sys.exit(bpy.app.version_string != '$BLENDER_VERSION')" 2>/dev/null; then
     log "installing bpy==$BLENDER_VERSION from PyPI (needs the CPython version bpy $BLENDER_VERSION was built for)"
     python3 -m venv "$venv"
-    "$venv/bin/python" -m pip install --quiet --disable-pip-version-check "bpy==$BLENDER_VERSION" \
-      || die "pip could not install bpy==$BLENDER_VERSION for $(python3 --version); check the wheel's Python tag on PyPI"
+    mkdir -p "$wheels"
+    "$venv/bin/python" -m pip download --quiet --disable-pip-version-check --no-deps --only-binary=:all: \
+      "bpy==$BLENDER_VERSION" -d "$wheels" \
+      || die "pip could not fetch a bpy==$BLENDER_VERSION wheel for $(python3 --version); check the wheel's Python tag on PyPI"
+    local whl
+    whl="$(find "$wheels" -maxdepth 1 -name "bpy-${BLENDER_VERSION}-*.whl" | head -n1)"
+    [[ -n "$whl" ]] || die "bpy wheel missing after download"
+    [[ "$(sha256sum "$whl" | cut -d ' ' -f1)" == "$COLONY_BPY_SHA256" ]] || die "bpy wheel SHA-256 mismatch: $whl"
+    "$venv/bin/python" -m pip install --quiet --disable-pip-version-check "$whl" || die "bpy wheel install failed"
   fi
-  cat > "$BIN/blender-py" <<WRAP
-#!/usr/bin/env bash
-# bpy module route: the script runs in-process with Blender in background mode.
-script="\$1"; shift
-exec "$venv/bin/python" -I "\$script" "\$@"
-WRAP
-  chmod +x "$BIN/blender-py"
-  [[ -L "$BIN/blender" ]] && unlink "$BIN/blender"
+  # bpy module route: the script runs in-process with Blender in background mode.
+  write_wrapper "$BIN/blender-py" "$venv/bin/python" -I
+  if [[ -L "$BIN/blender" ]]; then unlink "$BIN/blender"; fi
   echo bpy > "$COLONY_TOOLS_DIR/blender.source"
 }
 
@@ -117,18 +127,20 @@ install_colony_files() {
   done
   printf 'godot_scripts_ref=%s\nblender_addon_ref=%s\n' "$COLONY_GODOT_SCRIPTS_REF" "$COLONY_BLENDER_ADDON_REF" \
     > "$COLONY_TOOLS_DIR/colony/refs.txt"
+  printf '%s\n' "${GODOT_VERSION}.${GODOT_RELEASE}" > "$COLONY_TOOLS_DIR/godot.expected"
 }
 
 write_env() {
-  cat > "$ENV_FILE" <<ENV
-# Source this file: . "$ENV_FILE"
-export PATH="$BIN:\$PATH"
-export COLONY_TOOLS_DIR="$COLONY_TOOLS_DIR"
-export COLONY_GODOT_SCENE_INSPECT="$COLONY_TOOLS_DIR/colony/godot/colony_scene_inspect.gd"
-export COLONY_GODOT_RUNTIME_INSPECT="$COLONY_TOOLS_DIR/colony/godot/colony_runtime_inspect.gd"
-export COLONY_BLENDER_BATCH_GLB_CLI="$COLONY_TOOLS_DIR/colony/blender/colony_batch_glb/cli.py"
-export COLONY_BLENDER_INSPECT_SOURCE="$COLONY_TOOLS_DIR/colony/blender/colony_batch_glb/inspect_source.py"
-ENV
+  local c="$COLONY_TOOLS_DIR/colony"
+  {
+    echo '# Source this file to put the colony agent tools on PATH.'
+    printf 'export PATH=%q:"$PATH"\n' "$BIN"
+    printf 'export COLONY_TOOLS_DIR=%q\n' "$COLONY_TOOLS_DIR"
+    printf 'export COLONY_GODOT_SCENE_INSPECT=%q\n' "$c/godot/colony_scene_inspect.gd"
+    printf 'export COLONY_GODOT_RUNTIME_INSPECT=%q\n' "$c/godot/colony_runtime_inspect.gd"
+    printf 'export COLONY_BLENDER_BATCH_GLB_CLI=%q\n' "$c/blender/colony_batch_glb/cli.py"
+    printf 'export COLONY_BLENDER_INSPECT_SOURCE=%q\n' "$c/blender/colony_batch_glb/inspect_source.py"
+  } > "$ENV_FILE"
 }
 
 cmd_install() {
@@ -144,7 +156,7 @@ cmd_install() {
   esac
   install_colony_files
   write_env
-  log "installed. Next: . \"$ENV_FILE\" && $0 smoke"
+  log "installed. Next: . \"\$($0 env)\" && $0 smoke"
 }
 
 cmd_smoke() {
@@ -177,61 +189,123 @@ bpy.ops.wm.read_factory_settings(use_empty=True)
 bpy.ops.mesh.primitive_cube_add()
 bpy.ops.wm.save_as_mainfile(filepath=sys.argv[sys.argv.index("--") + 1])
 PY
-  local s_godot=fail s_scene=fail s_runtime=fail s_blender=fail s_export=fail s_handoff=fail s_verify=skipped
-  godot --headless --version >"$work/godot.version" 2>&1 && s_godot=pass
+  # Exit statuses only; the receipt step below also validates every artefact.
+  local x_godot=1 x_scene=1 x_runtime=1 x_blender=1 x_export=1 x_handoff=1 x_verify=skip
+  godot --headless --version >"$work/godot.version" 2>&1 && x_godot=0
   godot --headless --path "$proj" --import >"$work/import.log" 2>&1 || true
   godot --headless --path "$proj" --script "$COLONY_GODOT_SCENE_INSPECT" -- res://main.tscn "$out/scene.json" \
-    >"$work/scene.log" 2>&1 && s_scene=pass
+    >"$work/scene.log" 2>&1 && x_scene=0
   godot --headless --fixed-fps 60 --path "$proj" --script "$COLONY_GODOT_RUNTIME_INSPECT" -- res://main.tscn "$out/runtime.json" 3 \
-    >"$work/runtime.log" 2>&1 && s_runtime=pass
-  blender-py "$work/make_cube.py" -- "$work/blend/cube.blend" >"$work/blender.log" 2>&1 \
-    && [[ -f "$work/blend/cube.blend" ]] && s_blender=pass
+    >"$work/runtime.log" 2>&1 && x_runtime=0
+  blender-py "$work/make_cube.py" -- "$work/blend/cube.blend" >"$work/blender.log" 2>&1 && x_blender=0
   blender-py "$COLONY_BLENDER_BATCH_GLB_CLI" -- --input-dir "$work/blend" --output-dir "$out/glb" \
-    >"$work/export.log" 2>&1 && s_export=pass
+    >"$work/export.log" 2>&1 && x_export=0
   if [[ -f "$out/glb/cube.glb" ]]; then
     cp "$out/glb/cube.glb" "$proj/assets/"
-    godot --headless --path "$proj" --import >"$work/handoff.log" 2>&1 || true
-    compgen -G "$proj/.godot/imported/cube.glb-*.scn" >/dev/null && s_handoff=pass
+    godot --headless --path "$proj" --import >"$work/handoff.log" 2>&1 && x_handoff=0
   fi
   if [[ -n "${COLONY_GODOT_FORK_BIN:-}" ]]; then
-    if "$COLONY_GODOT_FORK_BIN" --headless --path "$proj" --verify-json "$out/verify.json" >"$work/verify.log" 2>&1; then
-      s_verify=pass
-    else
-      s_verify=fail
-    fi
+    x_verify=1
+    "$COLONY_GODOT_FORK_BIN" --headless --path "$proj" --verify-json "$out/verify.json" >"$work/verify.log" 2>&1 && x_verify=0
   fi
   local rc=0
-  python3 -I - "$receipt" "$work" "$out" "$COLONY_TOOLS_DIR" "${COLONY_SURFACE:-unlabelled}" "${COLONY_NATIVE:-false}" \
-    "$s_godot" "$s_scene" "$s_runtime" "$s_blender" "$s_export" "$s_handoff" "$s_verify" <<'PY' || rc=$?
-import datetime, json, os, platform, sys
-receipt, work, out, tools, surface, native, *states = sys.argv[1:]
+  python3 -I - "$receipt" "$work" "$out" "$proj" "$COLONY_TOOLS_DIR" "${COLONY_SURFACE:-unlabelled}" "${COLONY_NATIVE:-false}" \
+    "$x_godot" "$x_scene" "$x_runtime" "$x_blender" "$x_export" "$x_handoff" "$x_verify" <<'PY' || rc=$?
+import datetime, glob, json, os, platform, sys
+receipt, work, out, proj, tools, surface, native, *codes = sys.argv[1:]
 names = ["godot_headless", "godot_scene_inspector", "godot_runtime_inspector",
          "blender_background", "blender_batch_glb_export", "blender_to_godot_glb_import",
          "godot_fork_verify_json"]
-checks = dict(zip(names, states))
+exits = dict(zip(names, codes))
+problems = {n: [] for n in names}
+
 def read(path):
     try:
         with open(path) as fh:
             return fh.read().strip()
     except OSError:
         return None
-try:
-    with open(os.path.join(out, "glb", "cube.qa.json")) as fh:
-        qa = json.load(fh)["counts"]
-except Exception:
-    qa = None
+
+def load(name, path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except Exception as exc:
+        problems[name].append("unreadable %s: %s" % (os.path.basename(path), exc.__class__.__name__))
+        return None
+
+def expect(name, cond, why):
+    if not cond:
+        problems[name].append(why)
+
+expected = read(os.path.join(tools, "godot.expected")) or ""
+want_types = {"Node3D": 1, "Camera3D": 1, "StaticBody3D": 1, "CollisionShape3D": 1}
+
 version_lines = (read(os.path.join(work, "godot.version")) or "").splitlines()
+godot_version = version_lines[-1] if version_lines else None
+expect("godot_headless", bool(godot_version) and godot_version.startswith(expected + "."),
+       "version %r does not match pinned %r" % (godot_version, expected))
+pinned_engine = expected.replace(".stable", "-stable")
+
+scene = load("godot_scene_inspector", os.path.join(out, "scene.json"))
+if scene is not None:
+    expect("godot_scene_inspector", scene.get("schema") == "colony.godot.scene-inspection.v1", "unexpected schema")
+    expect("godot_scene_inspector", scene.get("node_count") == 4, "node_count %r != 4" % scene.get("node_count"))
+    expect("godot_scene_inspector", scene.get("node_types") == want_types, "node_types differ from fixture")
+    expect("godot_scene_inspector", scene.get("truncated") is False, "report truncated")
+    expect("godot_scene_inspector", scene.get("source_unchanged") is True, "scene source changed")
+    expect("godot_scene_inspector", str(scene.get("engine", {}).get("string", "")).startswith(pinned_engine),
+           "engine identity differs from pinned version")
+
+runtime = load("godot_runtime_inspector", os.path.join(out, "runtime.json"))
+if runtime is not None:
+    types = runtime.get("node_types") or {}
+    expect("godot_runtime_inspector", all(types.get(k, 0) >= v for k, v in want_types.items()),
+           "live node census misses fixture types")
+    expect("godot_runtime_inspector", runtime.get("truncated") is False, "report truncated")
+    expect("godot_runtime_inspector", isinstance(runtime.get("capability_summary"), dict), "no capability_summary")
+    expect("godot_runtime_inspector", str(runtime.get("engine", {}).get("string", "")).startswith(pinned_engine),
+           "engine identity differs from pinned version")
+
+expect("blender_background", os.path.isfile(os.path.join(work, "blend", "cube.blend")), "cube.blend not written")
+
+qa = load("blender_batch_glb_export", os.path.join(out, "glb", "cube.qa.json"))
+counts = qa.get("counts") if isinstance(qa, dict) else None
+expect("blender_batch_glb_export", os.path.isfile(os.path.join(out, "glb", "cube.glb")), "cube.glb not written")
+expect("blender_batch_glb_export", isinstance(counts, dict) and counts.get("triangles") == 12
+       and counts.get("mesh_objects") == 1, "QA counts %r do not describe one 12-triangle cube" % (counts,))
+batch = load("blender_batch_glb_export", os.path.join(out, "glb", "batch_receipt.json"))
+if batch is not None:
+    den = batch.get("denominator", {})
+    expect("blender_batch_glb_export", den.get("found") == 1 and den.get("failed") == 0, "batch receipt denominator off")
+
+expect("blender_to_godot_glb_import", bool(glob.glob(os.path.join(proj, ".godot", "imported", "cube.glb-*.scn"))),
+       "Godot produced no imported scene for cube.glb")
+
+checks = {}
+for n in names:
+    if exits[n] == "skip":
+        checks[n] = "skipped"
+        continue
+    if n == "godot_fork_verify_json":
+        load(n, os.path.join(out, "verify.json"))
+    if exits[n] != "0":
+        problems[n].insert(0, "exit %s" % exits[n])
+    checks[n] = "fail" if problems[n] else "pass"
+
 doc = {
-    "schema": "colony.agent-tools-smoke/v1",
+    "schema": "colony.agent-tools-smoke/v2",
     "at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
     "surface": surface,
     "native": native == "true",
     "host": {"system": platform.system(), "machine": platform.machine(), "python": platform.python_version()},
-    "godot_version": version_lines[-1] if version_lines else None,
+    "godot_version": godot_version,
+    "godot_expected": expected,
     "blender_source": read(os.path.join(tools, "blender.source")),
     "colony_refs": read(os.path.join(tools, "colony", "refs.txt")),
-    "glb_qa_counts": qa,
+    "glb_qa_counts": counts,
     "checks": checks,
+    "problems": {n: p for n, p in problems.items() if p and checks[n] == "fail"},
     "ok": all(v in ("pass", "skipped") for v in checks.values()),
 }
 with open(receipt, "w") as fh:
@@ -243,6 +317,8 @@ PY
     log "smoke failed; logs follow"
     tail -n 20 "$work"/*.log >&2 || true
     log "work dir kept for inspection: $work"
+  else
+    (cd "${TMPDIR:-/tmp}" && rm -rf -- "${work:?}")
   fi
   return "$rc"
 }
@@ -250,6 +326,6 @@ PY
 case "${1:-}" in
   install) cmd_install ;;
   smoke) cmd_smoke ;;
-  env) echo "$ENV_FILE" ;;
+  env) [[ -f "$ENV_FILE" ]] || die "not installed; run: $0 install"; echo "$ENV_FILE" ;;
   *) echo "usage: $0 install|smoke|env" >&2; exit 2 ;;
 esac
