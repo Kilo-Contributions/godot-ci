@@ -58,11 +58,17 @@ the pin, both inspector reports parse with the fixture's exact node census and t
 pinned engine identity, the GLB's QA JSON reports one 12-triangle cube, the batch
 receipt shows 1 found / 0 failed, and Godot writes an imported scene for the GLB.
 
-The receipt is `colony.agent-tools-smoke/v2` JSON with each check, the reasons for
-any failure, the pinned refs, the Blender route used, and `surface`/`native` labels
-taken from `COLONY_SURFACE` and `COLONY_NATIVE` (default `unlabelled` and `false`).
-Exit 0 only when every check passes or is skipped. The work dir is removed on
-success and kept on failure. A cloud run is not a native fleet receipt.
+The receipt is `colony.agent-tools-smoke/v3` JSON with each check, the reasons for
+any failure, the pinned refs and the Blender route used. `toolchain_ok` is true when
+every check passes or is skipped, and the exit code follows it.
+`full_colony_qualified` is true only when the fork's `--verify-json` check also ran
+and passed, so a stock-binary run never reads as a qualified colony fork.
+
+`surface_declared` and `native_declared` come from `COLONY_SURFACE` and
+`COLONY_NATIVE` (default `unlabelled` and `false`). They are whatever the caller
+says, not attested, so no gate should accept them alone as native proof;
+`attested_identity` is reserved for a trusted runner to fill in. The work dir is
+removed on success and kept on failure. A cloud run is not a native fleet receipt.
 
 ## Updating the pins
 

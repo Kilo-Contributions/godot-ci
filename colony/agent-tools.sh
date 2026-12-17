@@ -293,11 +293,15 @@ for n in names:
         problems[n].insert(0, "exit %s" % exits[n])
     checks[n] = "fail" if problems[n] else "pass"
 
+toolchain_ok = all(v in ("pass", "skipped") for v in checks.values())
 doc = {
-    "schema": "colony.agent-tools-smoke/v2",
+    "schema": "colony.agent-tools-smoke/v3",
     "at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-    "surface": surface,
-    "native": native == "true",
+    # Caller-declared labels from COLONY_SURFACE / COLONY_NATIVE. Not attested:
+    # never let these alone satisfy a native acceptance gate.
+    "surface_declared": surface,
+    "native_declared": native == "true",
+    "attested_identity": None,
     "host": {"system": platform.system(), "machine": platform.machine(), "python": platform.python_version()},
     "godot_version": godot_version,
     "godot_expected": expected,
@@ -306,12 +310,15 @@ doc = {
     "glb_qa_counts": counts,
     "checks": checks,
     "problems": {n: p for n, p in problems.items() if p and checks[n] == "fail"},
-    "ok": all(v in ("pass", "skipped") for v in checks.values()),
+    # Stock Godot/Blender toolchain plus colony scripts work end to end.
+    "toolchain_ok": toolchain_ok,
+    # True only when the fork's --verify-json check also ran and passed.
+    "full_colony_qualified": toolchain_ok and checks["godot_fork_verify_json"] == "pass",
 }
 with open(receipt, "w") as fh:
     json.dump(doc, fh, indent=2, sort_keys=True)
 print(json.dumps(doc, indent=2, sort_keys=True))
-sys.exit(0 if doc["ok"] else 1)
+sys.exit(0 if doc["toolchain_ok"] else 1)
 PY
   if [[ $rc -ne 0 ]]; then
     log "smoke failed; logs follow"
